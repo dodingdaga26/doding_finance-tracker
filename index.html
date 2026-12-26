@@ -502,18 +502,82 @@ td:last-child{border-bottom:0}td::before{content:attr(data-label);color:var(--mu
 .actions{flex-wrap:wrap}}</style><link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#101d33"><link rel="apple-touch-icon" href="icon-192.png"></head>
   <body>
 <script>
-const read = () => JSON.parse(localStorage.getItem("pwaData") || '{"rev":0,"data":null}');
+// Vault: ang records sa device ay naka-AES-GCM; ang passphrase ay hindi sine-save.
+let openVault, vmem = {}, vkey, vsalt, chain = Promise.resolve();
+const unlocked = new Promise((r) => (openVault = r));
+const b64 = (u) => { let s = ""; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const derive = async (pass, salt) => crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: 600000, hash: "SHA-256" },
+  await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]), { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+const persist = () => (chain = chain.then(async () => {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vkey, new TextEncoder().encode(JSON.stringify(vmem)));
+  localStorage.setItem("pwaVault", JSON.stringify({ salt: b64(vsalt), iv: b64(iv), data: b64(new Uint8Array(data)) }));
+}));
+const vault = {
+  getItem: (k) => vmem[k] ?? null,
+  setItem: (k, v) => { vmem[k] = String(v); persist(); },
+  removeItem: (k) => { delete vmem[k]; persist(); },
+  keys: () => Object.keys(vmem),
+};
+const sensitive = (k) => k === "pwaData" || k === "pwaSync" || k.startsWith("pwaBak_");
+addEventListener("DOMContentLoaded", () => {
+  const saved = JSON.parse(localStorage.getItem("pwaVault") || "null");
+  const box = document.createElement("div");
+  box.id = "lock";
+  box.style.cssText = "position:fixed;inset:0;z-index:99;background:#101d33;color:#fff;display:flex;align-items:center;justify-content:center;padding:20px";
+  box.innerHTML = `<form style="width:min(340px,100%);display:flex;flex-direction:column;gap:10px"><h2>🔒 ${saved ? "Enter your passphrase" : "Create a passphrase"}</h2>
+    <input type="password" id="pass" placeholder="Passphrase" required>${saved ? "" : '<input type="password" id="pass2" placeholder="Type it again" required><small>At least 8 characters. It cannot be recovered.</small>'}
+    <button class="btn">${saved ? "Unlock" : "Create"}</button>${saved ? '<button type="button" class="btn secondary" id="forgot">Forgot passphrase</button>' : ""}<small id="lockmsg"></small></form>`;
+  document.body.append(box);
+  const msg = (t) => (box.querySelector("#lockmsg").textContent = t);
+  box.querySelector("#forgot")?.addEventListener("click", () => {
+    if (!confirm("This ERASES the records on this device only. Records already synced stay in Google Drive. Continue?")) return;
+    localStorage.removeItem("pwaVault");
+    location.reload();
+  });
+  box.querySelector("form").onsubmit = async (e) => {
+    e.preventDefault();
+    const pass = box.querySelector("#pass").value;
+    if (!saved && (pass.length < 8 || pass !== box.querySelector("#pass2").value)) return msg("Use 8+ characters and type it the same twice.");
+    msg("Please wait...");
+    try {
+      vsalt = saved ? unb64(saved.salt) : crypto.getRandomValues(new Uint8Array(16));
+      vkey = await derive(pass, vsalt);
+      if (saved) vmem = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(saved.iv) }, vkey, unb64(saved.data))));
+      else {
+        const old = Object.keys(localStorage).filter(sensitive);
+        old.forEach((k) => (vmem[k] = localStorage.getItem(k)));
+        await persist();
+        old.forEach((k) => localStorage.removeItem(k));
+      }
+      box.remove();
+      openVault();
+    } catch (err) {
+      msg("Wrong passphrase.");
+    }
+  };
+  let left = 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) left = Date.now();
+    else if (left && Date.now() - left > 3e5 && !document.getElementById("lock")) location.reload();
+  });
+});
+</script>
+
+<script>
+const read = () => JSON.parse(vault.getItem("pwaData") || '{"rev":0,"data":null}');
 const server = {
-  loadData: (known) => { const c = read(); return c.rev === known ? { rev: c.rev } : c; },
+  loadData: async (known) => { await unlocked; const c = read(); return c.rev === known ? { rev: c.rev } : c; },
   saveData: (data, base) => {
     const c = read();
     if (c.rev !== base) return { conflict: true, ...c };
     const key = "pwaBak_" + new Date().toLocaleDateString("en-CA");
-    if (c.data && !localStorage.getItem(key)) {
-      Object.keys(localStorage).filter((k) => k.startsWith("pwaBak_")).sort().slice(0, -6).forEach((k) => localStorage.removeItem(k));
-      localStorage.setItem(key, c.data);
+    if (c.data && !vault.getItem(key)) {
+      vault.keys().filter((k) => k.startsWith("pwaBak_")).sort().slice(0, -6).forEach((k) => vault.removeItem(k));
+      vault.setItem(key, c.data);
     }
-    localStorage.setItem("pwaData", JSON.stringify({ rev: base + 1, data }));
+    vault.setItem("pwaData", JSON.stringify({ rev: base + 1, data }));
     if (cfg()) { setCfg({ ...cfg(), dirty: true }); setTimeout(sync, 100); }
     return { rev: base + 1 };
   },
@@ -527,11 +591,11 @@ window.google = { script: { run: runner() } };
 navigator.storage?.persist?.();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 </script><script>
-const cfg = () => JSON.parse(localStorage.getItem("pwaSync") || "null");
-const setCfg = (c) => localStorage.setItem("pwaSync", JSON.stringify(c));
+const cfg = () => JSON.parse(vault.getItem("pwaSync") || "null");
+const setCfg = (c) => vault.setItem("pwaSync", JSON.stringify(c));
 const call = async (body) => {
   const c = cfg();
-  const r = await (await fetch(c.url, { method: "POST", body: JSON.stringify({ ...body, key: c.key }) })).json();
+  const r = await (await fetch(c.url, { method: "POST", body: JSON.stringify({ ...body, key: c.key, device: c.device }) })).json();
   if (r.error) throw new Error(r.error);
   return r;
 };
@@ -540,22 +604,22 @@ const chip = (t) => {
   if (!e) { e = document.createElement("div"); e.id = "syncchip"; e.style.cssText = "position:fixed;right:10px;bottom:74px;z-index:4;background:#101d33;color:#fff;border-radius:20px;padding:5px 12px;font-size:12px"; document.body.append(e); }
   e.textContent = t;
 };
-const keep = (name, data) => data && localStorage.setItem("pwaBak_" + name + "-" + new Date().toISOString().slice(0, 19), data);
+const keep = (name, data) => data && vault.setItem("pwaBak_" + name + "-" + new Date().toISOString().slice(0, 19), data);
 let syncing = false;
 async function sync() {
   const c = cfg();
-  if (!c || syncing) return;
+  if (!c || syncing) return; if (!c.device) return chip("Tap Set up sync to verify this device");
   if (!navigator.onLine) return chip(c.dirty ? "Pending (offline)" : "Offline");
   syncing = true;
   try {
     const remote = await call({ action: "load", rev: c.rev });
     const local = read();
     let dirty = c.dirty, rev = c.rev;
-    if (remote.rev !== c.rev && remote.data) {
+    if (remote.rev !== c.rev && remote.data && remote.data !== local.data) {
       const useDrive = !dirty || !local.data || !confirm("This device and Google Drive have different records.\nOK = keep THIS device's records.\nCancel = use the records in Drive.");
       if (useDrive) {
         if (dirty) keep("device", local.data);
-        localStorage.setItem("pwaData", JSON.stringify({ rev: local.rev + 1, data: remote.data }));
+        vault.setItem("pwaData", JSON.stringify({ rev: local.rev + 1, data: remote.data }));
         dirty = false;
       } else keep("drive", remote.data);
       rev = remote.rev;
@@ -573,15 +637,31 @@ async function sync() {
     syncing = false;
   }
 }
-function setupSync() {
+async function setupSync() {
   const old = cfg() || {};
   const url = prompt("Apps Script web app URL (ends with /exec):", old.url || "");
   if (!url) return;
-  const key = prompt("Sync password (the SYNC_KEY you created):", old.key || "");
+  const key = prompt("Sync password (your SYNC_KEY):", old.key || "");
   if (!key) return;
   setCfg({ url: url.trim(), key, rev: -1, dirty: !!read().data });
-  sync();
+  try {
+    chip("Sending code...");
+    await call({ action: "otp" });
+    const code = prompt("Enter the 6-digit code sent to your Gmail:");
+    if (!code) return;
+    const r = await call({ action: "verify", code: code.trim() });
+    setCfg({ ...cfg(), device: r.device });
+    sync();
+  } catch (e) {
+    alert(e.message);
+    chip("Not verified");
+  }
 }
+document.addEventListener("click", async (e) => {
+  if (e.target.id !== "revoke" || !cfg()?.device || !confirm("Log out ALL devices, including this one?")) return;
+  try { await call({ action: "revoke" }); const c = cfg(); delete c.device; setCfg(c); alert("All devices logged out."); } catch (err) { alert(err.message); }
+});
+document.addEventListener("click", (e) => e.target.id === "locknow" && chain.then(() => location.reload()));
 addEventListener("online", sync);
 addEventListener("offline", sync);
 document.addEventListener("visibilitychange", () => !document.hidden && sync());
@@ -1179,12 +1259,12 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
             render();
           }
           if (e.target.id === "restorebak") {
-            const list = Object.keys(localStorage).filter((k) => k.startsWith("pwaBak_")).sort().reverse();
+            const list = vault.keys().filter((k) => k.startsWith("pwaBak_")).sort().reverse();
             if (!list.length) return alert("No automatic backup yet.");
             const day = prompt("Type the date to restore:\n" + list.map((k) => k.slice(7)).join("\n"), list[0].slice(7));
             if (!day || !list.includes("pwaBak_" + day)) return;
             if (!confirm("Replace current records with the " + day + " backup?")) return;
-            state = { ...state, ...JSON.parse(localStorage.getItem("pwaBak_" + day)) };
+            state = { ...state, ...JSON.parse(vault.getItem("pwaBak_" + day)) };
             if (save()) render();
           }
         });
@@ -1814,7 +1894,7 @@ function actionButtons(type, id) {
           return `${filters()}<div class="grid section">${card("Current month income", t.income)}${card("Monthly savings target", t.savings)}${card("Remaining after expenses", t.remaining)}${card("Yearly savings allocation", yrTotal)}</div><div class="card section"><h2 class="title">How savings work</h2><p class="muted">Savings allocation is 20% of salary under your workbook budget formula. This is a target, not proof that money was transferred to a savings account. Use Cash Flow to track actual balances.</p></div>`;
         }
         function settings() {
-          return `<div class="card"><h2 class="title">Your data and backups</h2><p class="muted">Saved on this device first, then synced to your Google Drive once sync is set up. Export a JSON backup regularly.</p><div class="tools"><button class="btn" id="export">↓ Export JSON backup</button><label class="btn secondary" for="import" style="cursor:pointer">↑ Import JSON backup</label><input id="import" type="file" accept="application/json,.json" class="hide"><button class="btn danger" id="reset">Clear all data</button></div></div><div class="card section"><h2 class="title">Import Excel</h2><p class="muted">Choose your template to add its records.</p><input type="file" id="xlimport" accept=".xlsx"><p class="muted">Wrong bank balances after an old import?</p><button class="btn secondary" id="repair">Fix imported records</button></div><div class="card section"><h2 class="title">Excel backup</h2><p class="muted">Downloads your template filled with your latest records.</p><div class="tools"><button class="btn" id="xlpick">Download Excel</button><button class="btn secondary" id="xlchange">Change template</button><input type="file" id="xltemplate" accept=".xlsx" class="hide"><button class="btn secondary" id="cardlimits">Set card limits</button><button class="btn secondary" id="restorebak">Restore automatic backup</button><button class="btn" id="syncsetup">Set up sync</button></div></div><div class="card section"><h2 class="title">Included features</h2><p class="muted">Responsive interface · PHP currency · Salary cutoffs · 60 / 20 / 20 budget · Expense categories · Bank balances · Cash Flow transfers · Travel · Medicine · Excel import and backup · Works offline</p></div>`;
+          return `<div class="card"><h2 class="title">Your data and backups</h2><p class="muted">Saved on this device first, then synced to your Google Drive once sync is set up. Export a JSON backup regularly.</p><div class="tools"><button class="btn" id="export">↓ Export JSON backup</button><label class="btn secondary" for="import" style="cursor:pointer">↑ Import JSON backup</label><input id="import" type="file" accept="application/json,.json" class="hide"><button class="btn danger" id="reset">Clear all data</button></div></div><div class="card section"><h2 class="title">Import Excel</h2><p class="muted">Choose your template to add its records.</p><input type="file" id="xlimport" accept=".xlsx"><p class="muted">Wrong bank balances after an old import?</p><button class="btn secondary" id="repair">Fix imported records</button></div><div class="card section"><h2 class="title">Excel backup</h2><p class="muted">Downloads your template filled with your latest records.</p><div class="tools"><button class="btn" id="xlpick">Download Excel</button><button class="btn secondary" id="xlchange">Change template</button><input type="file" id="xltemplate" accept=".xlsx" class="hide"><button class="btn secondary" id="cardlimits">Set card limits</button><button class="btn secondary" id="restorebak">Restore automatic backup</button><button class="btn" id="syncsetup">Set up sync</button><button class="btn secondary" id="locknow">Lock now</button><button class="btn danger" id="revoke">Log out all devices</button></div></div><div class="card section"><h2 class="title">Included features</h2><p class="muted">Responsive interface · PHP currency · Salary cutoffs · 60 / 20 / 20 budget · Expense categories · Bank balances · Cash Flow transfers · Travel · Medicine · Excel import and backup · Works offline</p></div>`;
         }
         function render() {
           nav();
