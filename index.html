@@ -514,17 +514,82 @@ const server = {
       localStorage.setItem(key, c.data);
     }
     localStorage.setItem("pwaData", JSON.stringify({ rev: base + 1, data }));
+    if (cfg()) { setCfg({ ...cfg(), dirty: true }); setTimeout(sync, 100); }
     return { rev: base + 1 };
   },
+  askAI: (question, summary) => cfg() ? call({ action: "ai", question, summary }).then((r) => r.answer) : "Set up sync first in Settings.",
 };
 const runner = (ok, fail) => new Proxy({}, { get: (_, n) =>
   n === "withSuccessHandler" ? (f) => runner(f, fail)
   : n === "withFailureHandler" ? (f) => runner(ok, f)
-  : (...a) => setTimeout(() => { let r; try { r = server[n](...a); } catch (e) { return fail(e); } ok(r); }) });
+  : (...a) => setTimeout(() => new Promise((y) => y(server[n](...a))).then(ok, fail)) });
 window.google = { script: { run: runner() } };
 navigator.storage?.persist?.();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+</script><script>
+const cfg = () => JSON.parse(localStorage.getItem("pwaSync") || "null");
+const setCfg = (c) => localStorage.setItem("pwaSync", JSON.stringify(c));
+const call = async (body) => {
+  const c = cfg();
+  const r = await (await fetch(c.url, { method: "POST", body: JSON.stringify({ ...body, key: c.key }) })).json();
+  if (r.error) throw new Error(r.error);
+  return r;
+};
+const chip = (t) => {
+  let e = document.getElementById("syncchip");
+  if (!e) { e = document.createElement("div"); e.id = "syncchip"; e.style.cssText = "position:fixed;right:10px;bottom:74px;z-index:4;background:#101d33;color:#fff;border-radius:20px;padding:5px 12px;font-size:12px"; document.body.append(e); }
+  e.textContent = t;
+};
+const keep = (name, data) => data && localStorage.setItem("pwaBak_" + name + "-" + new Date().toISOString().slice(0, 19), data);
+let syncing = false;
+async function sync() {
+  const c = cfg();
+  if (!c || syncing) return;
+  if (!navigator.onLine) return chip(c.dirty ? "Pending (offline)" : "Offline");
+  syncing = true;
+  try {
+    const remote = await call({ action: "load", rev: c.rev });
+    const local = read();
+    let dirty = c.dirty, rev = c.rev;
+    if (remote.rev !== c.rev && remote.data) {
+      const useDrive = !dirty || !local.data || !confirm("This device and Google Drive have different records.\nOK = keep THIS device's records.\nCancel = use the records in Drive.");
+      if (useDrive) {
+        if (dirty) keep("device", local.data);
+        localStorage.setItem("pwaData", JSON.stringify({ rev: local.rev + 1, data: remote.data }));
+        dirty = false;
+      } else keep("drive", remote.data);
+      rev = remote.rev;
+    } else rev = remote.rev;
+    if (dirty && read().data) {
+      const sent = read();
+      const r = await call({ action: "save", rev, data: sent.data });
+      if (!r.conflict) { rev = r.rev; dirty = read().rev !== sent.rev; }
+    }
+    setCfg({ ...cfg(), rev, dirty });
+    chip(dirty ? "Pending" : "Saved ✓");
+  } catch (e) {
+    chip("Sync error: " + e.message);
+  } finally {
+    syncing = false;
+  }
+}
+function setupSync() {
+  const old = cfg() || {};
+  const url = prompt("Apps Script web app URL (ends with /exec):", old.url || "");
+  if (!url) return;
+  const key = prompt("Sync password (the SYNC_KEY you created):", old.key || "");
+  if (!key) return;
+  setCfg({ url: url.trim(), key, rev: -1, dirty: !!read().data });
+  sync();
+}
+addEventListener("online", sync);
+addEventListener("offline", sync);
+document.addEventListener("visibilitychange", () => !document.hidden && sync());
+document.addEventListener("click", (e) => e.target.id === "syncsetup" && setupSync());
+setInterval(sync, 15000);
+setTimeout(sync, 1000);
 </script>
+
     <div class="wrap">
       <aside class="side">
         <div class="brand">◈ Finance <b>Pro</b></div>
@@ -669,7 +734,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
         try {
           if (localStorage.getItem("financeDark") === "1") document.body.classList.add("dark");
         } catch (e) {}
-        const pages = [ "Dashboard", "Lifetime Budget",
+        const pages = [ "Dashboard", "AI Assistant", "Lifetime Budget",
           "Salary",
           "Expenses",
           "Budget",
@@ -679,7 +744,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
           "Travel",
           "Medicine", "Goals", "Search", "Settings",
         ];
-        const icons = ["◫", "∞", "◈", "▤", "◉", "⇄", "▣", "₱", "◇", "▥", "✈", "✚", "◎", "⌕", "⚙"];
+        const icons = ["◫", "✦", "∞", "◈", "▤", "◉", "⇄", "▣", "₱", "◇", "▥", "✈", "✚", "◎", "⌕", "⚙"];
         function totals() {
           let sal = state.salary.filter((x) => +x.year === yr && +x.month === mo),
             ex = state.expenses.filter((x) => period(x.date)),
@@ -1749,7 +1814,7 @@ function actionButtons(type, id) {
           return `${filters()}<div class="grid section">${card("Current month income", t.income)}${card("Monthly savings target", t.savings)}${card("Remaining after expenses", t.remaining)}${card("Yearly savings allocation", yrTotal)}</div><div class="card section"><h2 class="title">How savings work</h2><p class="muted">Savings allocation is 20% of salary under your workbook budget formula. This is a target, not proof that money was transferred to a savings account. Use Cash Flow to track actual balances.</p></div>`;
         }
         function settings() {
-          return `<div class="card"><h2 class="title">Your data and backups</h2><p class="muted">Saved on this device only (no sync yet). Export a JSON backup regularly.</p><div class="tools"><button class="btn" id="export">↓ Export JSON backup</button><label class="btn secondary" for="import" style="cursor:pointer">↑ Import JSON backup</label><input id="import" type="file" accept="application/json,.json" class="hide"><button class="btn danger" id="reset">Clear all data</button></div></div><div class="card section"><h2 class="title">Import Excel</h2><p class="muted">Choose your template to add its records.</p><input type="file" id="xlimport" accept=".xlsx"><p class="muted">Wrong bank balances after an old import?</p><button class="btn secondary" id="repair">Fix imported records</button></div><div class="card section"><h2 class="title">Excel backup</h2><p class="muted">Downloads your template filled with your latest records.</p><div class="tools"><button class="btn" id="xlpick">Download Excel</button><button class="btn secondary" id="xlchange">Change template</button><input type="file" id="xltemplate" accept=".xlsx" class="hide"><button class="btn secondary" id="cardlimits">Set card limits</button><button class="btn secondary" id="restorebak">Restore automatic backup</button></div></div><div class="card section"><h2 class="title">Included features</h2><p class="muted">Responsive interface · PHP currency · Salary cutoffs · 60 / 20 / 20 budget · Expense categories · Bank balances · Cash Flow transfers · Travel · Medicine · Excel import and backup · Works offline</p></div>`;
+          return `<div class="card"><h2 class="title">Your data and backups</h2><p class="muted">Saved on this device first, then synced to your Google Drive once sync is set up. Export a JSON backup regularly.</p><div class="tools"><button class="btn" id="export">↓ Export JSON backup</button><label class="btn secondary" for="import" style="cursor:pointer">↑ Import JSON backup</label><input id="import" type="file" accept="application/json,.json" class="hide"><button class="btn danger" id="reset">Clear all data</button></div></div><div class="card section"><h2 class="title">Import Excel</h2><p class="muted">Choose your template to add its records.</p><input type="file" id="xlimport" accept=".xlsx"><p class="muted">Wrong bank balances after an old import?</p><button class="btn secondary" id="repair">Fix imported records</button></div><div class="card section"><h2 class="title">Excel backup</h2><p class="muted">Downloads your template filled with your latest records.</p><div class="tools"><button class="btn" id="xlpick">Download Excel</button><button class="btn secondary" id="xlchange">Change template</button><input type="file" id="xltemplate" accept=".xlsx" class="hide"><button class="btn secondary" id="cardlimits">Set card limits</button><button class="btn secondary" id="restorebak">Restore automatic backup</button><button class="btn" id="syncsetup">Set up sync</button></div></div><div class="card section"><h2 class="title">Included features</h2><p class="muted">Responsive interface · PHP currency · Salary cutoffs · 60 / 20 / 20 budget · Expense categories · Bank balances · Cash Flow transfers · Travel · Medicine · Excel import and backup · Works offline</p></div>`;
         }
         function render() {
           nav();
