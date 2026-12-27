@@ -509,10 +509,56 @@ const b64 = (u) => { let s = ""; for (let i = 0; i < u.length; i += 32768) s += 
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const derive = async (pass, salt) => crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: 600000, hash: "SHA-256" },
   await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]), { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+let vwrap;
+const newKey = () => crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+const importKey = (raw) => crypto.subtle.importKey("raw", raw, "AES-GCM", true, ["encrypt", "decrypt"]);
+// Ang data ay naka-encrypt sa random na susi; ang susi ay nakabalot sa password.
+async function rewrap(pass) {
+  vsalt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await derive(pass, vsalt), await crypto.subtle.exportKey("raw", vkey));
+  vwrap = { iv: b64(iv), key: b64(new Uint8Array(key)) };
+  await persist();
+}
+async function escrow() {
+  const old = JSON.parse(localStorage.getItem("pwaRecover") || "null");
+  const id = old?.id || crypto.randomUUID();
+  await call({ action: "escrow", id, vaultKey: b64(new Uint8Array(await crypto.subtle.exportKey("raw", vkey))) });
+  localStorage.setItem("pwaRecover", JSON.stringify({ url: cfg().url, id }));
+}
+async function forgot(saved) {
+  const r = JSON.parse(localStorage.getItem("pwaRecover") || "null");
+  if (!r || saved.v !== 2) {
+    if (confirm("Sync was never set up here, so the records cannot be recovered. ERASE this device's records and start again?")) { localStorage.removeItem("pwaVault"); location.reload(); }
+    return;
+  }
+  const post = async (body) => {
+    const out = await (await fetch(r.url, { method: "POST", body: JSON.stringify(body) })).json();
+    if (out.error) throw new Error(out.error);
+    return out;
+  };
+  try {
+    await post({ action: "otp" });
+    const a = await form("Reset password", [["code", "6-digit code from Gmail"], ["user", "Username"], ["pass", "New password, 8+ characters", "password"]]);
+    if (!a) return;
+    if (a.pass.length < 8) return alert("Use at least 8 characters.");
+    const out = await post({ action: "reset", code: a.code.trim(), user: a.user, pass: a.pass, id: r.id });
+    if (!out.vaultKey) throw new Error("No recovery key for this device.");
+    vkey = await importKey(unb64(out.vaultKey));
+    vwrap = saved.wrap;
+    vmem = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(saved.iv) }, vkey, unb64(saved.data))));
+    vmem.pwaSync = JSON.stringify({ ...JSON.parse(vmem.pwaSync), device: out.device });
+    await rewrap(a.pass);
+    alert("Password changed. Your records are kept.");
+    location.reload();
+  } catch (e) {
+    alert("Reset needs internet. " + e.message);
+  }
+}
 const persist = () => (chain = chain.then(async () => {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vkey, new TextEncoder().encode(JSON.stringify(vmem)));
-  localStorage.setItem("pwaVault", JSON.stringify({ salt: b64(vsalt), iv: b64(iv), data: b64(new Uint8Array(data)) }));
+  localStorage.setItem("pwaVault", JSON.stringify({ v: 2, wrap: vwrap, salt: b64(vsalt), iv: b64(iv), data: b64(new Uint8Array(data)) }));
 }));
 const vault = {
   getItem: (k) => vmem[k] ?? null,
@@ -526,35 +572,39 @@ addEventListener("DOMContentLoaded", () => {
   const box = document.createElement("div");
   box.id = "lock";
   box.style.cssText = "position:fixed;inset:0;z-index:99;background:#101d33;color:#fff;display:flex;align-items:center;justify-content:center;padding:20px";
-  box.innerHTML = `<form style="width:min(340px,100%);display:flex;flex-direction:column;gap:10px"><h2>🔒 ${saved ? "Enter your passphrase" : "Create a passphrase"}</h2>
-    <input type="password" id="pass" placeholder="Passphrase" required>${saved ? "" : '<input type="password" id="pass2" placeholder="Type it again" required><small>At least 8 characters. It cannot be recovered.</small>'}
-    <button class="btn">${saved ? "Unlock" : "Create"}</button>${saved ? '<button type="button" class="btn secondary" id="forgot">Forgot passphrase</button>' : ""}<small id="lockmsg"></small></form>`;
+  box.innerHTML = `<form style="width:min(340px,100%);display:flex;flex-direction:column;gap:10px"><h2>🔒 ${saved ? "Enter your password" : "Create a password"}</h2>
+    <input type="password" id="pass" placeholder="Password" required>${saved ? "" : '<input type="password" id="pass2" placeholder="Type it again" required><small>At least 8 characters. It cannot be recovered.</small>'}
+    <button class="btn">${saved ? "Unlock" : "Create"}</button>${saved ? '<button type="button" class="btn secondary" id="forgot">Forgot password</button>' : ""}<small id="lockmsg"></small></form>`;
   document.body.append(box);
   const msg = (t) => (box.querySelector("#lockmsg").textContent = t);
-  box.querySelector("#forgot")?.addEventListener("click", () => {
-    if (!confirm("This ERASES the records on this device only. Records already synced stay in Google Drive. Continue?")) return;
-    localStorage.removeItem("pwaVault");
-    location.reload();
-  });
+  box.querySelector("#forgot")?.addEventListener("click", () => forgot(saved));
   box.querySelector("form").onsubmit = async (e) => {
     e.preventDefault();
     const pass = box.querySelector("#pass").value;
     if (!saved && (pass.length < 8 || pass !== box.querySelector("#pass2").value)) return msg("Use 8+ characters and type it the same twice.");
     msg("Please wait...");
     try {
-      vsalt = saved ? unb64(saved.salt) : crypto.getRandomValues(new Uint8Array(16));
-      vkey = await derive(pass, vsalt);
-      if (saved) vmem = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(saved.iv) }, vkey, unb64(saved.data))));
-      else {
+      const open = async (key) => JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(saved.iv) }, key, unb64(saved.data))));
+      if (saved?.v === 2) {
+        vsalt = unb64(saved.salt);
+        vwrap = saved.wrap;
+        vkey = await importKey(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(vwrap.iv) }, await derive(pass, vsalt), unb64(vwrap.key)));
+        vmem = await open(vkey);
+      } else if (saved) {
+        vmem = await open(await derive(pass, unb64(saved.salt)));
+        vkey = await newKey();
+        await rewrap(pass);
+      } else {
+        vkey = await newKey();
         const old = Object.keys(localStorage).filter(sensitive);
         old.forEach((k) => (vmem[k] = localStorage.getItem(k)));
-        await persist();
+        await rewrap(pass);
         old.forEach((k) => localStorage.removeItem(k));
       }
       box.remove();
       openVault();
     } catch (err) {
-      msg("Wrong passphrase.");
+      msg("Wrong password.");
     }
   };
   let left = 0;
@@ -637,24 +687,44 @@ async function sync() {
     syncing = false;
   }
 }
+function form(title, fields) {
+  return new Promise((done) => {
+    const box = document.createElement("div");
+    box.id = "authbox";
+    box.style.cssText = "position:fixed;inset:0;z-index:100;background:#0a1729cc;display:flex;align-items:center;justify-content:center;padding:20px";
+    box.innerHTML = `<form class="card" style="width:min(340px,100%);display:flex;flex-direction:column;gap:10px"><h2 class="title">${title}</h2>${fields.map(([n, p, t]) => `<input name="${n}" type="${t || "text"}" placeholder="${p}" autocomplete="off">`).join("")}<button class="btn">Continue</button><button type="button" class="btn secondary">Cancel</button></form>`;
+    document.body.append(box);
+    const f = box.querySelector("form"), end = (v) => (box.remove(), done(v));
+    f.onsubmit = (e) => { e.preventDefault(); end(Object.fromEntries(new FormData(f))); };
+    f.querySelector('[type="button"]').onclick = () => end(null);
+  });
+}
 async function setupSync() {
-  const old = cfg() || {};
-  const url = prompt("Apps Script web app URL (ends with /exec):", old.url || "");
-  if (!url) return;
-  const key = prompt("Sync password (your SYNC_KEY):", old.key || "");
-  if (!key) return;
-  setCfg({ url: url.trim(), key, rev: -1, dirty: !!read().data });
   try {
+    const u = await form("Sync setup", [["url", "Apps Script URL (ends with /exec)"]]);
+    if (!u) return;
+    const url = u.url.trim() || cfg()?.url;
+    if (!url) return;
+    setCfg({ url, rev: -1, dirty: !!read().data });
+    const { registered } = await call({ action: "status" });
+    const a = await form(registered ? "Log in" : "Create your account", [["user", "Username"], ["pass", registered ? "Password (leave blank if forgotten)" : "Password, 8+ characters", "password"]]);
+    if (!a) return;
+    const forgot = registered && !a.pass;
+    if (!forgot && a.pass.length < 8) return alert("Use at least 8 characters.");
     chip("Sending code...");
-    await call({ action: "otp" });
-    const code = prompt("Enter the 6-digit code sent to your Gmail:");
-    if (!code) return;
-    const r = await call({ action: "verify", code: code.trim() });
+    await call(registered && !forgot ? { action: "login", ...a } : { action: "otp" });
+    const c = await form(forgot ? "Reset password" : "Check your Gmail", [["code", "6-digit code"], ...(forgot ? [["user", "Username"], ["pass", "New password, 8+ characters", "password"]] : [])]);
+    if (!c) return;
+    const creds = forgot ? c : { ...a, code: c.code };
+    const r = await call({ ...creds, code: creds.code.trim(), action: forgot ? "reset" : registered ? "verify" : "register" });
     setCfg({ ...cfg(), device: r.device });
+    await rewrap(creds.pass);
+    await escrow();
+    alert("Done. From now on, unlock the app with your account password.");
     sync();
   } catch (e) {
     alert(e.message);
-    chip("Not verified");
+    chip("Not logged in");
   }
 }
 document.addEventListener("click", async (e) => {
